@@ -1,0 +1,10 @@
+{
+ "format": 1,
+ "verifie_le": "2026-12-27",
+ "radars": 4274,
+ "officiels": 3309,
+ "osm": 4151,
+ "liste_officielle": "jeu-de-donnees-liste-des-radars-fixes-en-france-12-2025.csv",
+ "octets": 356104,
+ "sha256": "8cae2cdaeb640f7c8680584ebe776bb22d1d536ac42339b301708a38e1ee0515"
+}
