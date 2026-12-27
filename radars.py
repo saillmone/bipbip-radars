@@ -409,8 +409,10 @@ def main():
     a = p.parse_args()
     jour = datetime.date.today()
     if a.si_besoin and Path("etat.json").exists():
-        vu = datetime.date.fromisoformat(json.loads(Path("etat.json").read_text(encoding="utf-8"))["verifie_le"])
-        if (jour - vu).days < 3:
+        etat = json.loads(Path("etat.json").read_text(encoding="utf-8"))
+        vu = datetime.date.fromisoformat(etat["verifie_le"])
+        # Une base faite sans Lufop, par l'ancien programme, est toujours à refaire.
+        if (jour - vu).days < 3 and "Lufop" in etat.get("sources", ""):
             print(f"Base déjà refaite le {vu:%d/%m/%Y}, rien à faire.")
             return
     if a.donnees:
