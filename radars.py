@@ -2,10 +2,14 @@
 # -*- coding: utf-8 -*-
 """Rassemble les radars fixes de France dans radars.json.
 
-Sources : liste officielle du ministère de l'Intérieur (data.gouv.fr, Licence Ouverte 2.0)
-et OpenStreetMap (ODbL), qui apporte surtout le sens de contrôle et des radars en plus.
-Sans dépendance. En cas de doute sur une source, le programme s'arrête sans rien écrire.
+Lufop (ODbL) est la source principale. La liste officielle du ministère de l'Intérieur
+(data.gouv.fr, Licence Ouverte 2.0) et OpenStreetMap (ODbL) la contrôlent et la complètent.
+La base est refaite entièrement à chaque fois. Au moindre doute, rien n'est écrit.
+
+    CLE_LUFOP=... python3 radars.py            fabrique la base
+    python3 radars.py --donnees sources.json   même chose, sans réseau, sur des sources enregistrées
 """
+import argparse
 import csv
 import datetime
 import hashlib
@@ -21,6 +25,8 @@ import urllib.request
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import lufop
+
 JEU = "https://www.data.gouv.fr/api/1/datasets/6712583387af110196942793/"
 OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter"]
 REQUETE = """[out:json][timeout:300];
@@ -28,11 +34,12 @@ area["ISO3166-1"="FR"][admin_level=2]->.f;
 (node["highway"="speed_camera"](area.f);rel["type"="enforcement"](area.f);)->.a;
 .a out body;
 node(r.a);out skel;"""
-AGENT = {"User-Agent": "radars-fixes-france/1.0"}
+AGENT = {"User-Agent": "radars-fixes-france/2.0"}
 FORMAT = 1
-FUSION_M = 150          # radar officiel et radar OSM considérés comme le même
-BAISSE_MAX = 0.8        # une source qui perd plus de 20 % de ses radars est jugée douteuse
 MINIMUM = {"officiels": 2500, "osm": 1000}
+METROPOLE = (41.2, 51.2, -5.3, 9.7)
+PAIRE_M, LOIN_M, MEME_LIEU_M, MEME_APPAREIL_M = 150, 400, 60, 15
+CHANTIER_MAX_J = 365
 TYPES = {"ETF": "fixe", "ETD": "discriminant", "ETT": "tourelle", "ETU": "urbain",
          "ETVM": "tronçon", "ETFR": "feu rouge", "ETPN": "passage à niveau"}
 
@@ -136,69 +143,280 @@ def osm():
     return res
 
 
-def absorber(garde, autre):
-    for cap in autre["caps"]:
-        if all(ecart(cap, c) > 60 for c in garde["caps"]):
-            garde["caps"].append(cap)
-    if garde["type"] == "discriminant":     # la liste officielle donne souvent la limite des poids lourds
-        garde["vma"] = max(garde["vma"] or 0, autre["vma"] or 0) or None
-    garde["vma"] = garde["vma"] or autre["vma"]
+def distance_r(a, b):
+    return distance((a["lat"], a["lon"]), (b["lat"], b["lon"]))
 
 
-def fusionner(off, osm_):
-    """La liste officielle prime ; OSM apporte les sens et les radars en plus."""
-    cases = defaultdict(list)
+def en_metropole(r):
+    return METROPOLE[0] < r["lat"] < METROPOLE[1] and METROPOLE[2] < r["lon"] < METROPOLE[3]
 
-    def proche(r, limite, voulu):
-        la, lo = math.floor(r["lat"] * 100), math.floor(r["lon"] * 100)
-        l = [(distance((a["lat"], a["lon"]), (r["lat"], r["lon"])), a["id"], a) for i in (-1, 0, 1) for j in (-1, 0, 1)
-             for a in cases[la + i, lo + j] if a["id"][0] == voulu]
-        return min(l)[2] if l and min(l)[0] < limite else None
 
-    def ranger(r):
-        cases[math.floor(r["lat"] * 100), math.floor(r["lon"] * 100)].append(r)
-    for r in off:
-        ranger(r)
-    tous = list(off)
-    for b in osm_:
-        a = proche(b, FUSION_M, "F") or proche(b, 50, "O")
-        if a:
-            absorber(a, b)
+class Grille:
+    """Retrouve vite les radars proches d'un point."""
+    PAS = 0.01
+
+    def __init__(self, radars=()):
+        self.cases = defaultdict(list)
+        for r in radars:
+            self.cases[self.case(r)].append(r)
+
+    def case(self, r):
+        return math.floor(r["lat"] / self.PAS), math.floor(r["lon"] / self.PAS)
+
+    def proches(self, r, limite):
+        """[(distance, radar)] du plus proche au plus loin."""
+        n = 1 + int(limite / 700)
+        a, o = self.case(r)
+        l = [(distance_r(r, x), x["id"], x) for i in range(-n, n + 1) for j in range(-n, n + 1) for x in self.cases.get((a + i, o + j), ())]
+        return [(d, x) for d, _, x in sorted(l, key=lambda t: t[:2]) if d < limite]
+
+
+# ------------------------------------------------------------------- Lufop
+def categorie(nom):
+    """Le numéro de type varie selon les documents de Lufop ; le nom, lui, est stable."""
+    n = nom.lower()
+    for mot, c in (("chantier", "chantier"), ("feu rouge", "feu rouge"), ("passage", "passage à niveau"), ("covoiturage", "ignoré"),
+                   ("poid", "ignoré"), ("troncon debut", "tronçon"), ("troncon fin", "fin de tronçon"), ("radar fixe", "vitesse")):
+        if mot in n:
+            return c
+    return None
+
+
+def lire_lufop(bruts, jour):
+    """(radars, noms inconnus). Une fiche illisible compte comme inconnue."""
+    types = {"tourelle": "tourelle", "discriminant": "discriminant", "urbain": "urbain", "ancienne": "fixe"}
+    res, inconnus = [], Counter()
+    for r in bruts:
+        if r.get("pays") != "FR":
+            continue
+        c = categorie(r.get("name") or "")
+        try:
+            lat, lon = float(r["lat"]), float(r["lng"])
+        except (KeyError, TypeError, ValueError):
+            c = None
+        if c is None:
+            inconnus[(r.get("name") or "").strip()] += 1
+            continue
+        x = {"id": f"L{r['ID']}", "cat": c, "type": types.get(r.get("typeradar")) if c == "vitesse" else c, "vma": vitesse(str(r.get("vitesse") or "")),
+             "lat": lat, "lon": lon, "caps": [], "maj": str(r.get("update") or "")[:10]}
+        if c == "ignoré" or not en_metropole(x):
+            continue
+        if c == "chantier" and (not x["maj"] or (jour - datetime.date.fromisoformat(x["maj"])).days > CHANTIER_MAX_J):
+            continue
+        try:
+            cap = float(r.get("azimut")) % 360
+            x["caps"] = [cap, (cap + 180) % 360] if r.get("flash") == "D" else [cap]
+        except (TypeError, ValueError):
+            pass
+        res.append(x)
+    return res, inconnus
+
+
+# -------------------------------------------------------------- croisement
+def genre(r):
+    return "feu" if r["type"] in ("feu rouge", "passage à niveau") else "vitesse"
+
+
+def paires(a, b, limite, convient):
+    """Associations un à un, les plus proches d'abord : {position dans a: position dans b}."""
+    g = Grille(dict(x, _j=j) for j, x in enumerate(b))
+    l = sorted((d, i, x["_j"]) for i, r in enumerate(a) for d, x in g.proches(r, limite) if convient(r, x, d))
+    pris_a, pris_b, res = set(), set(), {}
+    for _, i, j in l:
+        if i not in pris_a and j not in pris_b:
+            pris_a.add(i)
+            pris_b.add(j)
+            res[i] = j
+    return res
+
+
+def croiser(lufop_, off, osm_):
+    """Rend la base et le compte de chaque décision."""
+    bilan = Counter()
+    chantiers = [r for r in lufop_ if r["cat"] == "chantier"]
+    fixes = [dict(r) for r in lufop_ if r["cat"] != "chantier"]
+    off, osm_ = [r for r in off if en_metropole(r)], [r for r in osm_ if en_metropole(r)]
+    g_osm = Grille(osm_)
+
+    def ajouter_sens(r, caps):
+        neufs = [c for c in caps if all(ecart(c, k) > 120 for k in r["caps"])]
+        if neufs and r["caps"]:
+            r["caps"] += neufs[:1]
+            r["confirmer"] = "sens"
+        return bool(neufs)
+
+    def completer(r, o):
+        if r["cat"] == "vitesse" and o["type"] and genre(o) == "vitesse" and (r["type"] is None or (r["type"] == "fixe" and o["type"] == "discriminant")):
+            r["type"] = o["type"]
+        if genre(r) == "vitesse" and genre(o) == "feu":
+            r["feu"] = True
+        elif genre(r) == "feu" and genre(o) == "vitesse" and o["vma"]:
+            r["type"], r["feu"] = o["type"], True
+        r["vma"] = r["vma"] or o["vma"]
+
+    # Les fins de tronçon participent : la liste officielle place souvent son point à la sortie.
+    p = paires(off, fixes, PAIRE_M, lambda o, r, d: genre(o) == genre(r) or d < MEME_APPAREIL_M)
+    for i, j in p.items():
+        completer(fixes[j], off[i])
+    bilan["officiels retrouvés"] = len(p)
+    g_fixes, pris, restants = Grille(fixes), {fixes[j]["id"] for j in p.values()}, []
+    for i, o in enumerate(off):
+        if i in p:
+            continue
+        # Deuxième fiche officielle pour le même appareil.
+        meme = next((r for _, r in g_fixes.proches(o, MEME_LIEU_M) if genre(r) == genre(o)), None)
+        if meme:
+            bilan["fiches officielles en double"] += 1
+            ajouter_sens(meme, [c for _, x in g_osm.proches(o, MEME_LIEU_M) if genre(x) == genre(o) for c in x["caps"]])
         else:
-            ranger(b)
-            tous.append(b)
-    return tous
+            restants.append(o)
+    libres = [r for r in fixes if r["id"] not in pris]
+
+    def osm_sur_place(o, r):
+        l = [x for _, x in g_osm.proches(o, MEME_LIEU_M) if genre(x) == genre(o)]
+        return any(distance_r(x, o) < distance_r(x, r) for x in l)
+    p = paires(restants, libres, LOIN_M, lambda o, r, d: genre(o) == genre(r) == "vitesse" and (o["type"] == "discriminant" or o["vma"] == r["vma"]) and not osm_sur_place(o, r))
+    for i, j in p.items():
+        completer(libres[j], restants[i])
+    bilan["officiels retrouvés plus loin"] = len(p)
+    seuls = []
+    for i, o in enumerate(restants):
+        if i in p:
+            continue
+        l = [x for _, x in g_osm.proches(o, 100) if genre(x) == genre(o)]
+        r = dict(o, cat=o["type"] if genre(o) == "feu" else "vitesse", maj="")
+        if l:
+            r["caps"] = list(next((x["caps"] for x in l if x["caps"]), []))
+            r["vma"] = next((x["vma"] for x in l if x["vma"]), r["vma"]) if o["type"] == "discriminant" else r["vma"]
+        else:
+            r["confirmer"] = "radar"
+        # La liste officielle répète parfois le même radar, au même endroit et dans le même sens.
+        if any(genre(x) == genre(r) and distance_r(x, r) < MEME_LIEU_M and (not x["caps"] or not r["caps"] or any(ecart(a, b) < 45 for a in x["caps"] for b in r["caps"])) for x in seuls):
+            bilan["fiches officielles répétées"] += 1
+            continue
+        bilan["officiels seuls, vus par OSM" if l else "officiels seuls, à confirmer"] += 1
+        seuls.append(r)
+    fixes = [r for r in fixes if r["cat"] != "fin de tronçon"]
+    for r in fixes:
+        proches = [c for _, x in g_osm.proches(r, MEME_LIEU_M) if genre(x) == genre(r) for c in x["caps"]]
+        if not r["caps"] and proches:
+            r["caps"] = proches[:1]
+            bilan["sens venu d'OSM"] += 1
+        elif r["caps"] and proches and all(ecart(c, k) > 120 for c in proches for k in r["caps"]):
+            ajouter_sens(r, proches)
+            bilan["sens opposés"] += 1
+        r["type"] = r["type"] or "fixe"
+    bilan["chantiers"] = len(chantiers)
+    return fixes + seuls + chantiers, bilan
+
+
+# ---------------------------------------------------- reprises et contrôles
+def lire_base(chemin):
+    if not Path(chemin).exists():
+        return []
+    return json.loads(Path(chemin).read_text(encoding="utf-8"))["radars"]
+
+
+def est_lufop(r):
+    return r["id"].startswith("L")
+
+
+def reprendre(lufop_, ancienne, echecs):
+    """Une zone en échec garde les radars Lufop de l'ancienne base. Une donnée fraîche l'emporte toujours."""
+    vus = {r["id"] for r in lufop_}
+    repris = [dict(r, cat=categorie_base(r), caps=[float(c) for c in r.get("caps", [])], vma=r.get("vma"), maj=r.get("maj", ""), repris=r.get("repris", 0) + 1)
+              for r in ancienne if est_lufop(r) and r["id"] not in vus and any(z.contient(r["lat"], r["lon"]) for z in echecs)]
+    return lufop_ + [r for r in repris if r["repris"] <= 4]
+
+
+def categorie_base(r):
+    return r["type"] if r["type"] in ("chantier", "feu rouge", "passage à niveau", "tronçon") else "vitesse"
+
+
+def controler(base, lus, ancienne, echecs, nb_zones, inconnus, nb_fiches, bilan, nb_off):
+    """Raisons de ne pas publier. Une liste vide : tout va bien.
+
+    [lus] : radars de Lufop avant croisement. Après, les autres sources cacheraient une panne de Lufop.
+    """
+    raisons = []
+
+    def dire(condition, texte):
+        if condition:
+            raisons.append(texte)
+    dire(len(echecs) > 0.10 * nb_zones, f"{len(echecs)} zones en échec sur {nb_zones}")
+    dire(sum(inconnus.values()) > 0.01 * max(1, nb_fiches), f"noms inconnus chez Lufop : {dict(inconnus.most_common(5))}")
+    fixes = [r for r in base if r["cat"] != "chantier"]
+    lus = [r for r in lus if r["cat"] != "chantier"]
+    vit = [r for r in lus if r["cat"] == "vitesse"]
+    dire(len(lus) < 2500, f"seulement {len(lus)} radars fixes chez Lufop")
+    dire(sum(bool(r["caps"]) for r in lus) < 0.95 * len(lus), "trop de radars sans sens")
+    dire(sum(bool(r["vma"]) for r in vit) < 0.95 * len(vit), "trop de radars de vitesse sans vitesse")
+    dire(bilan["officiels retrouvés"] + bilan["officiels retrouvés plus loin"] + bilan["fiches officielles en double"] < 0.85 * nb_off, "trop peu de radars officiels retrouvés")
+    avant = [dict(r, cat=categorie_base(r)) for r in ancienne if r["type"] != "chantier" and en_metropole(r)]
+    if any(est_lufop(r) for r in avant):        # comparaison possible seulement entre deux bases de même origine
+        dire(len(fixes) < 0.9 * len(avant), f"{len(avant)} radars fixes la dernière fois, {len(fixes)} maintenant")
+        n, m = Counter(r["cat"] for r in fixes), Counter(r["cat"] for r in avant)
+        for c in m:
+            dire(m[c] - n[c] > max(10, 0.2 * m[c]), f"catégorie {c} : {m[c]} la dernière fois, {n[c]} maintenant")
+        # Par carré d'environ 100 km : une réponse partielle ne se voit pas dans le total.
+        def carre(r):
+            return math.floor(r["lat"]), math.floor(r["lon"] / 1.4)
+        n, m = Counter(map(carre, fixes)), Counter(map(carre, avant))
+        for c in m:
+            dire(m[c] - n[c] > max(5, 0.3 * m[c]), f"autour de {c[0] + .5:.1f}, {(c[1] + .5) * 1.4:.1f} : {m[c]} la dernière fois, {n[c]} maintenant")
+    return raisons
+
+
+# --------------------------------------------------------------- programme
+def ecrire(base, titre, bilan, sortie, jour):
+    lignes = []
+    for r in sorted(base, key=lambda r: (r["id"][0], int(r["id"][1:]) if r["id"][1:].isdigit() else 0, r["id"])):
+        o = {"id": r["id"], "type": r["type"], "vma": r["vma"], "lat": round(r["lat"], 5), "lon": round(r["lon"], 5),
+             "caps": sorted({round(c) % 360 for c in r["caps"]}), "feu": r.get("feu"), "confirmer": r.get("confirmer"), "maj": r["maj"] or None, "repris": r.get("repris")}
+        lignes.append(json.dumps({k: v for k, v in o.items() if v not in (None, [], False)}, ensure_ascii=False, separators=(",", ":")))
+    texte = '{"format":%d,"radars":[\n%s\n]}\n' % (FORMAT, ",\n".join(lignes))
+    json.loads(texte)
+    sortie = Path(sortie)
+    (sortie / "radars.json").write_bytes(texte.encode())
+    # La date change chaque semaine : elle garde aussi la tâche GitHub active (arrêt après 60 jours sans activité).
+    (sortie / "etat.json").write_text(json.dumps({
+        "format": FORMAT, "verifie_le": jour.isoformat(), "radars": len(base), "liste_officielle": titre, "bilan": dict(bilan),
+        "octets": len(texte.encode()), "sha256": hashlib.sha256(texte.encode()).hexdigest(),
+        "sources": "Lufop.net (ODbL 1.0), ministère de l'Intérieur (Licence Ouverte 2.0), contributeurs OpenStreetMap (ODbL 1.0)",
+    }, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
 def main():
-    print("Liste officielle ...")
-    off, ignores, titre = officiels()
-    print(f"  {len(off)} radars, {ignores} sans position, fichier {titre}")
-    print("OpenStreetMap ...")
-    autres = osm()
-    print(f"  {len(autres)} radars, dont {sum(bool(r['caps']) for r in autres)} avec un sens")
-    fichier, fiche = Path("radars.json"), Path("etat.json")
-    avant = json.loads(fiche.read_text(encoding="utf-8")) if fiche.exists() else {}
-    for nom, n in (("officiels", len(off)), ("osm", len(autres))):
-        plancher = max(MINIMUM[nom], avant.get(nom, 0) * BAISSE_MAX)
-        if n < plancher:
-            sys.exit(f"Source douteuse : {n} radars {nom}, au moins {plancher:.0f} attendus. Rien n'a été changé.")
-    tous = fusionner(off, autres)
-    print(f"Total : {len(tous)} radars, dont {sum(bool(r['caps']) for r in tous)} avec un sens")
-    print("  " + ", ".join(f"{t} {n}" for t, n in Counter(r["type"] for r in tous).most_common()))
-    lignes = []
-    for r in sorted(tous, key=lambda r: r["id"]):
-        o = {"id": r["id"], "type": r["type"], "vma": r["vma"], "lat": round(r["lat"], 5), "lon": round(r["lon"], 5),
-             "caps": sorted(round(c) % 360 for c in r["caps"])}
-        lignes.append(json.dumps({k: v for k, v in o.items() if v not in (None, [])}, ensure_ascii=False, separators=(",", ":")))
-    texte = '{"format":%d,"radars":[\n%s\n]}\n' % (FORMAT, ",\n".join(lignes))
-    json.loads(texte)
-    fichier.write_bytes(texte.encode())
-    # La date change chaque semaine : elle garde aussi la tâche GitHub active (arrêt après 60 jours sans activité).
-    fiche.write_text(json.dumps({
-        "format": FORMAT, "verifie_le": datetime.date.today().isoformat(), "radars": len(tous), "officiels": len(off), "osm": len(autres),
-        "liste_officielle": titre, "octets": len(texte.encode()), "sha256": hashlib.sha256(texte.encode()).hexdigest(),
-    }, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    p = argparse.ArgumentParser()
+    p.add_argument("--donnees", help="sources enregistrées, pour refaire la base sans réseau")
+    p.add_argument("--sortie", default=".")
+    a = p.parse_args()
+    jour = datetime.date.today()
+    if a.donnees:
+        d = json.loads(Path(a.donnees).read_text(encoding="utf-8"))
+        off, autres, bruts, titre, echecs, nb_zones = d["officiels"], d["osm"], d["lufop"], d["titre"], [], 1
+    else:
+        print("Liste officielle ...")
+        off, ignores, titre = officiels()
+        print(f"  {len(off)} radars, {ignores} sans position, fichier {titre}")
+        print("OpenStreetMap ...")
+        autres = osm()
+        print(f"  {len(autres)} radars")
+        for nom, n in (("officiels", len(off)), ("osm", len(autres))):
+            if n < MINIMUM[nom]:
+                sys.exit(f"Source douteuse : {n} radars {nom}. Rien n'a été changé.")
+        print("Lufop ...")
+        fiches, echecs, nb_zones = lufop.collecter([(r["lat"], r["lon"]) for r in off + autres if en_metropole(r)])
+        bruts = list(fiches.values())
+    ancienne = lire_base("radars.json")
+    lus, inconnus = lire_lufop(bruts, jour)
+    base, bilan = croiser(reprendre(lus, ancienne, echecs), off, autres)
+    print(f"Total : {len(base)} radars. " + ", ".join(f"{k} {v}" for k, v in bilan.items()))
+    print("  " + ", ".join(f"{t} {n}" for t, n in Counter(r["type"] for r in base).most_common()))
+    raisons = controler(base, lus, ancienne, echecs, nb_zones, inconnus, len(bruts), bilan, sum(map(en_metropole, off)))
+    if raisons:
+        sys.exit("Base refusée, l'ancienne reste en place :\n  " + "\n  ".join(raisons))
+    ecrire(base, titre, bilan, a.sortie, jour)
 
 
 if __name__ == "__main__":
