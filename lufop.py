@@ -55,7 +55,10 @@ def masquer(texte, cle):
 
 
 def interroger(cle, zone):
-    """Liste brute des radars, ou None. Une réponse qui n'est pas une liste est un échec."""
+    """Liste brute des radars, ou None en cas d'échec.
+
+    L'API répond `null`, et non `[]`, quand elle ne trouve rien. Toute autre réponse qu'une liste est un échec.
+    """
     p = urllib.parse.urlencode({"key": cle, "format": "json", "pays": "fr", "nbr": PLEIN, "q": f"{zone.lat:.4f},{zone.lon:.4f}",
                                 "m": math.ceil(zone.demi * 10)}, safe=",")
     try:
@@ -64,6 +67,8 @@ def interroger(cle, zone):
     except (OSError, ValueError) as e:
         print("  " + masquer(f"{type(e).__name__} {e}", cle)[:120])
         return None
+    if o is None:
+        return []
     return o if isinstance(o, list) and all(isinstance(x, dict) and "ID" in x for x in o) else None
 
 

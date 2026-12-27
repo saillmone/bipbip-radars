@@ -63,6 +63,11 @@ class Croisement(unittest.TestCase):
         b, _ = croiser(fin, [off(1, 3010, "tronçon")])
         self.assertEqual(list(b), ["L1"])
 
+    def test_troncon_officiel_isole(self):
+        deb = fiche(1, nom="FR Radar Troncon Debut FR", vitesse="80")
+        self.assertEqual(set(croiser([deb], [off(1, 300, "tronçon")], [osm(1, 300, [0])])[0]), {"L1"})
+        self.assertEqual(set(croiser([deb], [off(1, 5000, "tronçon")], [osm(1, 5000, [0])])[0]), {"L1", "F1"})
+
     def test_second_passage(self):
         self.assertEqual(set(croiser([fiche(1)], [off(1, 300)])[0]), {"L1"})
         self.assertEqual(set(croiser([fiche(1)], [off(1, 500)])[0]), {"L1", "F1"})
@@ -122,6 +127,14 @@ class Collecte(unittest.TestCase):
         r, echecs, n = lufop.collecter(self.POINTS, "x", lambda c, z: [], 0)
         self.assertTrue(echecs)
 
+    def test_reponses_de_l_api(self):
+        import io
+        import unittest.mock as mock
+        z = lufop.Zone(48, 2, 50)
+        for corps, attendu in ((b"null", []), (b"[]", []), (b"<html>erreur</html>", None), (b'{"error":"key"}', None), (b'[{"x":1}]', None), (b'[{"ID":"1"}]', [{"ID": "1"}])):
+            with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(corps)), mock.patch("builtins.print"):
+                self.assertEqual(lufop.interroger("x", z), attendu, corps)
+
     def test_cle_masquee(self):
         self.assertEqual(lufop.masquer("https://x?key=ab%2Fc et ab/c", "ab/c"), "https://x?key=*** et ***")
 
@@ -153,6 +166,13 @@ class Protections(unittest.TestCase):
                 self.assertTrue(self.controle(g, [] if nom == "un carré à moitié vide" else o, b)[0])
         z = lufop.Zone(46, 1, 50)
         self.assertTrue(self.controle(f, o, b, [z] * 10)[0])
+
+    def test_reprise_limitee_et_fins_de_troncon(self):
+        z = lufop.Zone(48, 0, 50)
+        r = {"id": "L9", "type": "fin de tronçon", "lat": 48.0, "lon": 0.0, "caps": [0], "maj": "2026-12-01"}
+        self.assertEqual(R.reprendre([], [r], [z])[0]["cat"], "fin de tronçon")
+        self.assertEqual(R.reprendre([], [dict(r, repris=4)], [z]), [])
+        self.assertEqual(R.reprendre([], [r], []), [])
 
     def test_reprise(self):
         f, o = self.base()

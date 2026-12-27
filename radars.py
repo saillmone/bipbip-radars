@@ -275,6 +275,11 @@ def croiser(lufop_, off, osm_):
     def osm_sur_place(o, r):
         l = [x for _, x in g_osm.proches(o, MEME_LIEU_M) if genre(x) == genre(o)]
         return any(distance_r(x, o) < distance_r(x, r) for x in l)
+    # Un tronçon officiel près d'une entrée ou d'une sortie connue, à la même vitesse : c'est le même, même si OSM le voit aussi.
+    bornes = Grille(r for r in fixes if r["cat"] in ("tronçon", "fin de tronçon"))
+    n = len(restants)
+    restants = [o for o in restants if o["type"] != "tronçon" or not any(r["vma"] == o["vma"] for _, r in bornes.proches(o, LOIN_M))]
+    bilan["tronçons officiels déjà connus"] = n - len(restants)
     p = paires(restants, libres, LOIN_M, lambda o, r, d: genre(o) == genre(r) == "vitesse" and (o["type"] == "discriminant" or o["vma"] == r["vma"]) and not osm_sur_place(o, r))
     for i, j in p.items():
         completer(libres[j], restants[i])
@@ -322,7 +327,10 @@ def est_lufop(r):
 
 
 def reprendre(lufop_, ancienne, echecs):
-    """Une zone en échec garde les radars Lufop de l'ancienne base. Une donnée fraîche l'emporte toujours."""
+    """Une zone en échec garde les radars Lufop de l'ancienne base. Une donnée fraîche l'emporte toujours.
+
+    `repris` compte les semaines de reprise. Seuls ces radars-là le portent : les autres lignes ne changent pas.
+    """
     vus = {r["id"] for r in lufop_}
     repris = [dict(r, cat=categorie_base(r), caps=[float(c) for c in r.get("caps", [])], vma=r.get("vma"), maj=r.get("maj", ""), repris=r.get("repris", 0) + 1)
               for r in ancienne if est_lufop(r) and r["id"] not in vus and any(z.contient(r["lat"], r["lon"]) for z in echecs)]
@@ -330,7 +338,7 @@ def reprendre(lufop_, ancienne, echecs):
 
 
 def categorie_base(r):
-    return r["type"] if r["type"] in ("chantier", "feu rouge", "passage à niveau", "tronçon") else "vitesse"
+    return r["type"] if r["type"] in ("chantier", "feu rouge", "passage à niveau", "tronçon", "fin de tronçon") else "vitesse"
 
 
 def controler(base, lus, ancienne, echecs, nb_zones, inconnus, nb_fiches, bilan, nb_off):
@@ -368,16 +376,12 @@ def controler(base, lus, ancienne, echecs, nb_zones, inconnus, nb_fiches, bilan,
 
 
 # --------------------------------------------------------------- programme
-def ecrire(base, titre, bilan, sortie, jour):
-    lignes = []
-    for r in sorted(base, key=lambda r: (r["id"][0], int(r["id"][1:]) if r["id"][1:].isdigit() else 0, r["id"])):
-        o = {"id": r["id"], "type": r["type"], "vma": r["vma"], "lat": round(r["lat"], 5), "lon": round(r["lon"], 5),
-             "caps": sorted({round(c) % 360 for c in r["caps"]}), "feu": r.get("feu"), "confirmer": r.get("confirmer"), "maj": r["maj"] or None, "repris": r.get("repris")}
-        lignes.append(json.dumps({k: v for k, v in o.items() if v not in (None, [], False)}, ensure_ascii=False, separators=(",", ":")))
-    texte = '{"format":%d,"radars":[\n%s\n]}\n' % (FORMAT, ",\n".join(lignes))
-    json.loads(texte)
+def ecrire(base, fins, titre, bilan, sortie, jour):
     sortie = Path(sortie)
+    texte = mettre_en_forme(base)
     (sortie / "radars.json").write_bytes(texte.encode())
+    # Les sorties de tronçon ne sont pas annoncées, mais il les faut pour reprendre une zone en échec la semaine suivante.
+    (sortie / "fins-de-troncon.json").write_bytes(mettre_en_forme(fins).encode())
     # La date change chaque semaine : elle garde aussi la tâche GitHub active (arrêt après 60 jours sans activité).
     (sortie / "etat.json").write_text(json.dumps({
         "format": FORMAT, "verifie_le": jour.isoformat(), "radars": len(base), "liste_officielle": titre, "bilan": dict(bilan),
@@ -386,12 +390,29 @@ def ecrire(base, titre, bilan, sortie, jour):
     }, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
+def mettre_en_forme(radars):
+    lignes = []
+    for r in sorted(radars, key=lambda r: (r["id"][0], int(r["id"][1:]) if r["id"][1:].isdigit() else 0, r["id"])):
+        o = {"id": r["id"], "type": r["type"], "vma": r["vma"], "lat": round(r["lat"], 5), "lon": round(r["lon"], 5),
+             "caps": sorted({round(c) % 360 for c in r["caps"]}), "feu": r.get("feu"), "confirmer": r.get("confirmer"), "maj": r["maj"] or None, "repris": r.get("repris")}
+        lignes.append(json.dumps({k: v for k, v in o.items() if v not in (None, [], False)}, ensure_ascii=False, separators=(",", ":")))
+    texte = '{"format":%d,"radars":[\n%s\n]}\n' % (FORMAT, ",\n".join(lignes))
+    json.loads(texte)
+    return texte
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--donnees", help="sources enregistrées, pour refaire la base sans réseau")
     p.add_argument("--sortie", default=".")
+    p.add_argument("--si-besoin", action="store_true", help="ne fait rien si la base a été refaite depuis moins de 3 jours")
     a = p.parse_args()
     jour = datetime.date.today()
+    if a.si_besoin and Path("etat.json").exists():
+        vu = datetime.date.fromisoformat(json.loads(Path("etat.json").read_text(encoding="utf-8"))["verifie_le"])
+        if (jour - vu).days < 3:
+            print(f"Base déjà refaite le {vu:%d/%m/%Y}, rien à faire.")
+            return
     if a.donnees:
         d = json.loads(Path(a.donnees).read_text(encoding="utf-8"))
         off, autres, bruts, titre, echecs, nb_zones = d["officiels"], d["osm"], d["lufop"], d["titre"], [], 1
@@ -410,13 +431,14 @@ def main():
         bruts = list(fiches.values())
     ancienne = lire_base("radars.json")
     lus, inconnus = lire_lufop(bruts, jour)
-    base, bilan = croiser(reprendre(lus, ancienne, echecs), off, autres)
+    tous = reprendre(lus, ancienne + lire_base("fins-de-troncon.json"), echecs)
+    base, bilan = croiser(tous, off, autres)
     print(f"Total : {len(base)} radars. " + ", ".join(f"{k} {v}" for k, v in bilan.items()))
     print("  " + ", ".join(f"{t} {n}" for t, n in Counter(r["type"] for r in base).most_common()))
     raisons = controler(base, lus, ancienne, echecs, nb_zones, inconnus, len(bruts), bilan, sum(map(en_metropole, off)))
     if raisons:
         sys.exit("Base refusée, l'ancienne reste en place :\n  " + "\n  ".join(raisons))
-    ecrire(base, titre, bilan, a.sortie, jour)
+    ecrire(base, [r for r in tous if r["cat"] == "fin de tronçon"], titre, bilan, a.sortie, jour)
 
 
 if __name__ == "__main__":

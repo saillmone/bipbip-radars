@@ -3,6 +3,7 @@ name: Mise à jour des radars
 on:
   schedule:
     - cron: "23 4 * * 1"      # chaque lundi matin
+    - cron: "23 4 * * 2"      # le mardi, seulement si le lundi a échoué
   workflow_dispatch:
 
 permissions:
@@ -13,15 +14,19 @@ concurrency: radars
 jobs:
   radars:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
-      - run: python3 radars.py
+      - run: python3 essais.py
+      - run: python3 radars.py ${{ github.event_name == 'schedule' && '--si-besoin' || '' }}
+        env:
+          CLE_LUFOP: ${{ secrets.CLE_LUFOP }}
+          PYTHONUNBUFFERED: "1"
       - name: Enregistrer
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add radars.json etat.json
+          git add radars.json etat.json fins-de-troncon.json
           git diff --cached --quiet && exit 0
           git commit -m "Radars vérifiés le $(date +%d/%m/%Y)"
           git push
