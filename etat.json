@@ -1,10 +1,20 @@
 {
  "format": 1,
- "verifie_le": "2026-12-27",
- "radars": 4274,
- "officiels": 3309,
- "osm": 4151,
+ "verifie_le": "2026-12-28",
+ "radars": 4184,
  "liste_officielle": "jeu-de-donnees-liste-des-radars-fixes-en-france-12-2025.csv",
- "octets": 356104,
- "sha256": "8cae2cdaeb640f7c8680584ebe776bb22d1d536ac42339b301708a38e1ee0515"
+ "bilan": {
+  "officiels retrouvés": 3046,
+  "fiches officielles en double": 20,
+  "tronçons officiels déjà connus": 4,
+  "officiels retrouvés plus loin": 22,
+  "officiels seuls, à confirmer": 42,
+  "officiels seuls, vus par OSM": 60,
+  "fiches officielles répétées": 12,
+  "sens opposés": 33,
+  "chantiers": 768
+ },
+ "octets": 442906,
+ "sha256": "a81a82eacc324cb7b9522e4796ebc36054b99de86300a27d6e77673e3ff7e7a7",
+ "sources": "Lufop.net (ODbL 1.0), ministère de l'Intérieur (Licence Ouverte 2.0), contributeurs OpenStreetMap (ODbL 1.0)"
 }
