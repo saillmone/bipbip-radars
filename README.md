@@ -1,4 +1,6 @@
-# Radars fixes de France
+# Radars fixes et limitations de vitesse
+
+## Radars fixes de France
 
 `radars.json` rassemble les radars fixes de métropole. Il est refait entièrement chaque lundi à partir de trois sources :
 
@@ -26,5 +28,16 @@ Au moindre doute sur une source, rien n'est publié et l'ancienne base reste en 
 
     python3 essais.py                          les essais des règles, sans réseau
     CLE_LUFOP=... python3 radars.py            refait la base
+
+## Cartes par département
+
+`cartes.json` donne, pour chaque département disponible, l'adresse, la taille, la date et l'empreinte de sa carte. Les cartes sont dans les [versions publiées](https://github.com/saillmone/bipbip-donnees/releases). Ce sont des bases SQLite compressées : routes, limitations de vitesse et panneaux.
+
+- Routes et limitations : © les contributeurs [OpenStreetMap](https://www.openstreetmap.org/copyright), ODbL 1.0.
+- Position des panneaux (table `panneau`) et vitesses baissées d'après ces panneaux (table `correction`) : photos de [Panoramax](https://panoramax.fr) et de ses contributeurs, [Licence Ouverte 2.0](https://www.etalab.gouv.fr/licence-ouverte-open-licence/). Les vitesses d'OpenStreetMap restent intactes à côté.
+
+**Les cartes sont distribuées sous ODbL 1.0.** Pour les réutiliser, citez : « Données : contributeurs OpenStreetMap, ODbL 1.0 ; Panoramax et ses contributeurs, Licence Ouverte 2.0 ».
+
+## Avertissement
 
 Ces données peuvent être incomplètes ou fausses. Elles ne dispensent jamais de respecter les limitations.
