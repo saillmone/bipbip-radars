@@ -56,7 +56,9 @@ class Croisement(unittest.TestCase):
         self.assertEqual(set(b), {"L1", "F1"})
 
     def test_chantier_trop_vieux(self):
-        self.assertEqual(croiser([fiche(1, nom="Radar de Chantier FR", maj="2025-12-01 00:00:00")])[0], {})
+        # 24 mois au plus.
+        self.assertEqual(set(croiser([fiche(1, nom="Radar de Chantier FR", maj="2025-12-01 00:00:00")])[0]), {"L1"})
+        self.assertEqual(croiser([fiche(1, nom="Radar de Chantier FR", maj="2024-12-01 00:00:00")])[0], {})
 
     def test_fin_de_troncon(self):
         fin = [fiche(1, nom="FR Radar Troncon Debut FR"), fiche(2, 3000, nom="Radar Troncon Fin FR")]

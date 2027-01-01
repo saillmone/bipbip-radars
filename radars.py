@@ -39,7 +39,7 @@ FORMAT = 1
 MINIMUM = {"officiels": 2500, "osm": 1000}
 METROPOLE = (41.2, 51.2, -5.3, 9.7)
 PAIRE_M, LOIN_M, MEME_LIEU_M, MEME_APPAREIL_M = 150, 400, 60, 15
-CHANTIER_MAX_J = 365
+CHANTIER_MAX_J = 730
 TYPES = {"ETF": "fixe", "ETD": "discriminant", "ETT": "tourelle", "ETU": "urbain",
          "ETVM": "tronçon", "ETFR": "feu rouge", "ETPN": "passage à niveau"}
 
